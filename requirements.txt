@@ -1,0 +1,13 @@
+﻿requests
+beautifulsoup4
+lxml
+pydantic
+python-dotenv
+SQLAlchemy
+alembic
+loguru
+pytest
+curl-cffi
+playwright
+PyYAML
+playwright-stealth

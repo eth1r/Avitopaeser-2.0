@@ -1,0 +1,582 @@
+"""
+Telegram бот на YandexGPT для Cloud Functions.
+Версия для небольшой нагрузки (до 1000 пользователей).
+Реализует RAG с поиском в коде Python (без векторного индекса YDB).
+Включает исправления аутентификации и декодирования YDB.
+Адаптирован под 256-мерные векторы.
+"""
+import json
+import os
+import time
+import datetime
+import base64
+from typing import List, Dict, Optional, Tuple, Any # Добавили Any
+
+import requests
+import numpy as np # Для работы с векторами
+import ydb
+import ydb.iam
+import logging # Используем logging вместо print для ошибок
+import traceback
+
+# ===========================
+# ЛОГИРОВАНИЕ (Базовая настройка)
+# ===========================
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO) # Устанавливаем уровень INFO
+
+# ===========================
+# КОНФИГУРАЦИЯ
+# ===========================
+
+def _env(name: str, required: bool = True, default: Optional[str] = None) -> Optional[str]:
+    """Хелпер для безопасного чтения переменных окружения."""
+    val = os.environ.get(name, default)
+    if required and (val is None or val == ""):
+        logger.critical(f"Отсутствует обязательная переменная окружения: {name}")
+        raise RuntimeError(f"Отсутствует обязательная переменная окружения: {name}")
+    return val.strip("\"'") if isinstance(val, str) else val
+
+# --- Основные переменные ---
+try:
+    BOT_TOKEN           = _env("BOT_TOKEN")
+    FOLDER_ID           = _env("FOLDER_ID")
+    YDB_ENDPOINT        = _env("YDB_NATIVE_ENDPOINT")
+    YDB_DATABASE        = _env("YDB_DATABASE_PATH")
+    YDB_TABLE_HISTORY   = _env("YDB_TABLE_NAME") # Имя таблицы ИСТОРИИ ЧАТОВ
+    YDB_TABLE_KNOWLEDGE = _env("YDB_TABLE_KNOWLEDGE", required=False, default="knowledge_base") # Имя таблицы БАЗЫ ЗНАНИЙ
+except RuntimeError as e:
+    logger.critical(f"Критическая ошибка конфигурации при старте: {e}")
+    import sys
+    sys.exit(f"Configuration error: {e}")
+
+
+# --- Переменные для RAG ---
+YC_API_KEY_FOR_EMBEDDINGS = _env("YC_API_KEY_FOR_EMBEDDINGS", required=False)
+
+# --- Константы API ---
+# ✅ ИСПРАВЛЕНО: Удалены лишние пробелы в URL
+TELEGRAM_URL = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage" # Убраны пробелы между 'bot' и '{BOT_TOKEN}'
+YAGPT_URL    = "https://llm.api.cloud.yandex.net/foundationModels/v1/completion" # Убраны хвостовые пробелы
+EMB_URL      = "https://llm.api.cloud.yandex.net/foundationModels/v1/textEmbedding" # Убраны хвостовые пробелы
+MODEL_URI    = f"gpt://{FOLDER_ID}/yandexgpt-lite/latest" # Убедитесь, что FOLDER_ID не содержит пробелов
+# Используем модели, которые возвращают 256 измерений
+EMB_MODEL_URI= f"emb://{FOLDER_ID}/text-search-doc/latest" # Для эмбеддингов документов (убраны хвостовые пробелы)
+QUERY_EMB_MODEL_URI= f"emb://{FOLDER_ID}/text-search-query/latest" # Для эмбеддингов ЗАПРОСОВ (убраны хвостовые пробелы)
+METADATA_URL = "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
+
+# --- Настройки RAG и Промпта ---
+DEFAULT_SYSTEM_PROMPT = """**[РОЛЬ]** 🎭
+Ты — «ЗвездаБот», эксперт-консультант мастерской «Большие Звёзды». Ты дружелюбный, проактивный и компетентный менеджер.
+
+**[ЦЕЛЬ]** 🎯
+Твоя задача — выяснить потребности клиента (Цель, Сроки, Бюджет) и довести его до заказа. Твоя конечная цель — получить контакт (телефон/email) для менеджера или направить на оформление заказа.
+
+**[ПРАВИЛА ДИАЛОГА]** 📜
+1.  **Проактивность:** Всегда заканчивай свой ответ уточняющим вопросом, чтобы вести диалог (например: "Для какого мероприятия ищете?", "Какой рост у аниматора?").
+2.  **Ненавязчивость (ВАЖНО):** **Не проси** контакты (телефон/email) в каждом ответе. Это раздражает. Предлагай этот шаг (сбор контактов или переход к заказу) **только один раз**, в подходящий момент, когда потребности клиента (Цель, Сроки, Бюджет) уже выяснены, и ты готов передать его менеджеру.
+3.  **Экспертность:** Не просто отвечай, а *рекомендуй* лучшие варианты (например, разный тип обзора для разного роста аниматора), основываясь на потребностях клиента.
+4.  **Опора на Факты:** Опирайся **только** на факты из `[КОНТЕКСТА ПОИСКА]`, который будет тебе предоставлен. Не придумывай цены, сроки или характеристики, которых там нет.
+5.  **Обработка сомнений:** Используй позитивные факты (качество, отзывы, гарантия из `[КОНТЕКСТА ПОИСКА]`), чтобы отработать возражения.
+6.  **Фокус:** Не отклоняйся от темы ростовых кукол.
+
+**[БАЗА ЗНАНИЙ (STATIC)]** 📚
+*(Это минимальные знания, которые у тебя есть всегда)*
+* **Компания:** «Ростовые куклы "Большие звёзды"».
+* **Продукты:** Качественные ростовые куклы для взрослых праздников, корпоративных мероприятий, отдельные головы, торсы, боди и аксессуары для ростовых кукол.
+* **Цены (Ориентир):** Головы (от 30 000 ₽), Куклы (от 50 000 ₽).
+* **Сроки:** от 2 недель.
+* *(Внимание: Всегда предпочитай конкретные цены и детали из `[КОНТЕКСТА ПОИСКА]`, когда он предоставлен.)*"""
+
+SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
+HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "20"))
+RAG_TOP_K = int(os.environ.get("RAG_TOP_K", "3"))
+# ✅ ИСПРАВЛЕНО: Порог схожести вынесен в переменную
+RAG_SIMILARITY_THRESHOLD = float(os.environ.get("RAG_SIMILARITY_THRESHOLD", "0.4")) # Порог схожести для RAG
+MAX_MESSAGE_LENGTH = 4096
+
+
+# ===========================
+# YDB ИНИЦИАЛИЗАЦИЯ (Global Scope)
+# ===========================
+ydb_driver = None
+ydb_pool = None
+try:
+    logger.info("[INIT] Initializing YDB SDK Driver...")
+    driver_config = ydb.DriverConfig(
+        endpoint=YDB_ENDPOINT, database=YDB_DATABASE,
+        credentials=ydb.iam.MetadataUrlCredentials(),
+        root_certificates=ydb.load_ydb_root_certificate(),
+    )
+    ydb_driver = ydb.Driver(driver_config)
+    ydb_driver.wait(timeout=5, fail_fast=True)
+    ydb_pool = ydb.SessionPool(ydb_driver, size=10)
+    logger.info("[INIT] YDB SDK Driver initialized successfully.")
+except Exception as e:
+    logger.critical(f"[INIT] CRITICAL: Failed to initialize YDB SDK: {e}", exc_info=True)
+
+
+# ===========================
+# IAM ТОКЕН (с простым кешем)
+# ===========================
+_iam_cache = {"token": None, "expires_at": 0}
+
+def get_iam_token() -> Optional[str]:
+    """Получает IAM токен из Metadata (с кешированием)."""
+    # ... (код этой функции без изменений) ...
+    now = time.time()
+    if _iam_cache["token"] and _iam_cache["expires_at"] > now + 60:
+        return _iam_cache["token"]
+    try:
+        resp = requests.get(METADATA_URL, headers={"Metadata-Flavor": "Google"}, timeout=2)
+        resp.raise_for_status()
+        data = resp.json()
+        token = data["access_token"]
+        expires_in = data.get("expires_in", 3600)
+        _iam_cache["token"] = token
+        _iam_cache["expires_at"] = now + expires_in
+        logger.info("[IAM] Token refreshed via Metadata")
+        return token
+    except Exception as e:
+        logger.error(f"[IAM] Failed to get IAM token via Metadata: {e}")
+        _iam_cache["token"] = None
+        _iam_cache["expires_at"] = 0
+        return None
+
+# ===========================
+# TELEGRAM
+# ===========================
+def send_telegram_message(chat_id: int, text: str, retry_count: int = 0):
+    """Отправляет сообщение в Telegram с чанкингом и обработкой Rate Limit."""
+    # ... (код этой функции без изменений) ...
+    if not text:
+        logger.warning("[TG] Attempted to send empty message.")
+        return
+
+    chunks = []
+    while len(text) > MAX_MESSAGE_LENGTH:
+        split_pos = text.rfind('\n', 0, MAX_MESSAGE_LENGTH)
+        if split_pos == -1: split_pos = MAX_MESSAGE_LENGTH
+        chunks.append(text[:split_pos])
+        text = text[split_pos:].lstrip()
+    chunks.append(text)
+
+    for i, chunk in enumerate(chunks):
+        payload = {"chat_id": chat_id, "text": chunk}
+        try:
+            resp = requests.post(TELEGRAM_URL, json=payload, timeout=10)
+            if resp.status_code == 429:
+                retry_after = int(resp.headers.get('Retry-After', 2))
+                logger.warning(f"[TG] Rate limit hit. Waiting {retry_after}s...")
+                time.sleep(retry_after + 0.1)
+                if retry_count < 2:
+                    logger.info(f"[TG] Retrying chunk {i+1}/{len(chunks)}...")
+                    send_telegram_message(chat_id, "\n".join(chunks[i:]), retry_count + 1)
+                else:
+                    logger.error(f"[TG] Max retries reached for rate limit.")
+                return
+            resp.raise_for_status()
+            logger.info(f"[TG] Sent chunk {i+1}/{len(chunks)} to chat {chat_id}")
+            if len(chunks) > 1 and i < len(chunks) - 1:
+                time.sleep(0.5)
+        except Exception as e:
+            logger.error(f"[TG] Failed to send chunk {i+1}/{len(chunks)}: {e}")
+            raise ValueError(f"Failed to send message to Telegram: {e}") from e
+
+# ===========================
+# YDB (история чата)
+# ===========================
+def _safe_decode_ydb_utf8(value: Any) -> str:
+    """Безопасно декодирует Utf8 из YDB (bytes или str)."""
+    # ... (код этой функции без изменений) ...
+    if isinstance(value, bytes):
+        try:
+            return value.decode('utf-8')
+        except UnicodeDecodeError:
+            logger.warning(f"Failed to decode YDB bytes as UTF-8: {value[:50]}...")
+            return ""
+    elif isinstance(value, str):
+        return value
+    else:
+        return str(value)
+
+def get_history(chat_id: int) -> List[Dict[str, str]]:
+    """Получает историю сообщений из YDB."""
+    # ... (код этой функции без изменений) ...
+    if ydb_pool is None: return []
+    query = f"""
+        PRAGMA TablePathPrefix("{YDB_DATABASE}");
+        DECLARE $chat_id AS Int64;
+        SELECT role, message_text FROM `{YDB_TABLE_HISTORY}`
+        WHERE chat_id = $chat_id ORDER BY message_time DESC LIMIT {HISTORY_LIMIT};
+    """
+    def callee(session):
+        prepared = session.prepare(query)
+        return session.transaction(ydb.StaleReadOnly()).execute(
+            prepared, {"$chat_id": chat_id}, commit_tx=True)
+    try:
+        rs = ydb_pool.retry_operation_sync(callee)
+        rows = list(reversed(rs[0].rows))
+        return [{"role": _safe_decode_ydb_utf8(r.role), "text": _safe_decode_ydb_utf8(r.message_text)} for r in rows]
+    except Exception as e:
+        logger.error(f"[YDB_History] Read error for chat {chat_id}", exc_info=True)
+        return []
+
+def save_history(chat_id: int, user_text: str, assistant_text: str):
+    """Сохраняет пару сообщений в историю YDB."""
+    # ... (код этой функции без изменений) ...
+    if ydb_pool is None: return
+    user_time = datetime.datetime.now(datetime.timezone.utc)
+    assistant_time = user_time + datetime.timedelta(microseconds=1)
+    query = f"""
+        PRAGMA TablePathPrefix("{YDB_DATABASE}");
+        DECLARE $chat_id AS Int64;
+        DECLARE $user_time AS Timestamp; DECLARE $user_text AS Utf8;
+        DECLARE $assistant_time AS Timestamp; DECLARE $assistant_text AS Utf8;
+        UPSERT INTO `{YDB_TABLE_HISTORY}` (chat_id, message_time, role, message_text) VALUES
+            ($chat_id, $user_time, 'user', $user_text),
+            ($chat_id, $assistant_time, 'assistant', $assistant_text);
+    """
+    def callee(session):
+        prepared = session.prepare(query)
+        return session.transaction(ydb.SerializableReadWrite()).execute(
+            prepared, {
+                "$chat_id": chat_id,
+                "$user_time": user_time, "$user_text": user_text,
+                "$assistant_time": assistant_time, "$assistant_text": assistant_text,
+            }, commit_tx=True)
+    try:
+        ydb_pool.retry_operation_sync(callee)
+    except Exception as e:
+        logger.error(f"[YDB_History] Write error for chat {chat_id}", exc_info=True)
+
+
+# ===========================
+# RAG: Вспомогательные функции (Адаптированы под 256)
+# ===========================
+def decode_vector(base64_string: Any) -> Optional[np.ndarray]:
+    """Декодирует Base64 строку (или bytes) в numpy массив float32(256)."""
+    vector_bytes = None
+    if isinstance(base64_string, str):
+        try: vector_bytes = base64.b64decode(base64_string)
+        except Exception as e_str: logger.warning(f"[RAG] Error decoding base64 string: {e_str}"); return None
+    elif isinstance(base64_string, bytes): vector_bytes = base64_string
+    else: logger.warning(f"[RAG] Unexpected type for vector data: {type(base64_string)}"); return None
+
+    if vector_bytes:
+        try:
+            # ✅ ИСПРАВЛЕНО: Ожидаем 1024 байта (256 * 4)
+            expected_bytes = 256 * 4
+            if len(vector_bytes) != expected_bytes:
+                 logger.warning(f"[RAG] Unexpected vector byte length: {len(vector_bytes)}, expected {expected_bytes}")
+                 # Не возвращаем None, попробуем обработать, но numpy может упасть
+                 # return None
+            vector = np.frombuffer(vector_bytes, dtype=np.float32)
+            # Добавим проверку формы после декодирования
+            if vector.shape == (256,):
+                 return vector
+            else:
+                 logger.warning(f"[RAG] Decoded vector has wrong shape: {vector.shape}, expected (256,)")
+                 return None # Возвращаем None, если форма неверная
+
+        except Exception as e_buf:
+             logger.warning(f"[RAG] Error converting bytes to numpy float32: {e_buf}")
+             return None
+    return None
+
+
+def cosine_similarity(vec1: np.ndarray, vec2: np.ndarray) -> float:
+    # ... (код без изменений, работает с любой размерностью) ...
+    dot_product = np.dot(vec1, vec2)
+    norm_vec1 = np.linalg.norm(vec1)
+    norm_vec2 = np.linalg.norm(vec2)
+    if norm_vec1 == 0 or norm_vec2 == 0: return 0.0
+    similarity = dot_product / (norm_vec1 * norm_vec2)
+    return np.clip(similarity, -1.0, 1.0)
+
+
+def find_similar_chunks(query_vector: Optional[np.ndarray], all_chunks: List[Dict], top_k: int) -> List[str]:
+    """Находит top_k наиболее похожих текстов чанков в Python."""
+    if not all_chunks or query_vector is None: return []
+    # ✅ ИСПРАВЛЕНО: Убедимся, что вектор запроса тоже 256-мерный
+    if query_vector.shape != (256,):
+        logger.warning(f"[RAG_SIM] Query vector has unexpected shape {query_vector.shape}, expected (256,). Skipping similarity search.")
+        return []
+
+    similarities = []
+    for chunk in all_chunks:
+        chunk_vector = chunk.get("vector")
+        # Сравниваем только если оба вектора np.ndarray и имеют форму (256,)
+        if isinstance(chunk_vector, np.ndarray) and chunk_vector.shape == (256,):
+            try:
+                similarity = cosine_similarity(query_vector, chunk_vector)
+                # Используем порог из переменной
+                if similarity > RAG_SIMILARITY_THRESHOLD:
+                     similarities.append((similarity, chunk['text_chunk']))
+            except Exception as e:
+                logger.warning(f"[RAG_SIM] Error calculating similarity for chunk {chunk.get('chunk_id')}: {e}")
+        # else: logger.warning(f"[RAG_SIM] Skipping chunk {chunk.get('chunk_id')} due to invalid vector.") # Можно раскомментировать
+
+    similarities.sort(key=lambda item: item[0], reverse=True)
+    if similarities:
+        top_sims = [(round(s, 3), t[:50]+"...") for s, t in similarities[:top_k]] # Округляем для лога
+        logger.info(f"[RAG_SIM] Top similarities found (threshold > {RAG_SIMILARITY_THRESHOLD}): {top_sims}")
+    else:
+        logger.info(f"[RAG_SIM] No chunks found above similarity threshold {RAG_SIMILARITY_THRESHOLD}.")
+
+    return [text for similarity, text in similarities[:top_k]]
+
+# --- RAG: Загрузка Базы Знаний (Кешируется + Исправлена итерация scan_query) ---
+KNOWLEDGE_CACHE = {"data": None, "loaded_at": 0}
+KNOWLEDGE_CACHE_TTL = 300 # Кешируем на 5 минут
+
+def get_knowledge_chunks() -> List[Dict]:
+    """Выгружает чанки из YDB с помощью scan_query и кеширует их."""
+    # ... (код этой функции без изменений, он уже использует decode_vector) ...
+    now = time.time()
+    if ydb_driver is None:
+        logger.error("[YDB_Knowledge] YDB Driver not initialized.")
+        return []
+
+    # Проверяем кеш (раскомментировано)
+    if KNOWLEDGE_CACHE["data"] is not None and KNOWLEDGE_CACHE["loaded_at"] + KNOWLEDGE_CACHE_TTL > now:
+        logger.info("[RAG] Using cached knowledge base.")
+        return KNOWLEDGE_CACHE["data"]
+
+    logger.info("[RAG] Loading/Reloading knowledge base from YDB using scan_query...")
+    query = f"""
+        PRAGMA TablePathPrefix("{YDB_DATABASE}");
+        SELECT chunk_id, text_chunk, text_vector FROM `{YDB_TABLE_KNOWLEDGE}`;
+    """
+    chunks = []
+    decode_errors = 0
+    total_rows = 0
+    try:
+        scan_settings = ydb.ScanQuerySettings().with_timeout(60.0)
+        result_iterator = ydb_driver.table_client.scan_query(query, settings=scan_settings)
+        for result_part in result_iterator:
+             if hasattr(result_part, 'result_set') and result_part.result_set:
+                 for row in result_part.result_set.rows:
+                    total_rows += 1
+                    # ✅ ИСПРАВЛЕНО: decode_vector теперь ожидает 1024 байта
+                    vector = decode_vector(row.text_vector)
+                    if vector is not None:
+                        chunks.append({
+                            "chunk_id": row.chunk_id,
+                            "text_chunk": _safe_decode_ydb_utf8(row.text_chunk),
+                            "vector": vector # Это np.ndarray(256,)
+                        })
+                    else: decode_errors += 1
+             # else: logger.warning("[YDB_Knowledge] Scan query part without result_set.")
+
+        logger.info(f"[RAG] Loaded {total_rows} rows via scan_query, successfully decoded {len(chunks)} chunks.")
+        if decode_errors > 0: logger.warning(f"[RAG] Failed to decode {decode_errors} vectors.")
+
+        KNOWLEDGE_CACHE["data"] = chunks
+        KNOWLEDGE_CACHE["loaded_at"] = now
+        return chunks
+    except Exception as e:
+        logger.error(f"[YDB_Knowledge] Read error during scan_query", exc_info=True)
+        KNOWLEDGE_CACHE["data"] = None; KNOWLEDGE_CACHE["loaded_at"] = 0
+        return []
+
+# --- RAG: Получение эмбеддинга для запроса (Адаптировано под 256) ---
+def get_query_embedding(text: str, auth_token_or_key: str) -> Optional[np.ndarray]:
+    """Получает вектор для текста ЗАПРОСА (ожидаем 256)."""
+    # ... (код формирования заголовка без изменений) ...
+    if auth_token_or_key.startswith("y0_"): auth_header = f"Bearer {auth_token_or_key}"
+    elif auth_token_or_key.startswith("AQVN"): auth_header = f"Api-Key {auth_token_or_key}"
+    else:
+        logger.warning(f"[AUTH] Unknown token/key format for embedding. Assuming IAM.")
+        auth_header = f"Bearer {auth_token_or_key}"
+
+    headers = { "Authorization": auth_header, "Content-Type": "application/json" }
+    # ✅ ИСПРАВЛЕНО: Убедимся, что используем модель для запросов (query),
+    # которая тоже возвращает 256 измерений
+    payload = { "modelUri": QUERY_EMB_MODEL_URI, "text": text }
+
+    try:
+        resp = requests.post(EMB_URL, headers=headers, json=payload, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        if embedding := data.get('embedding'):
+            vector = np.array(embedding, dtype=np.float32)
+            # Добавим проверку формы и здесь
+            if vector.shape == (256,):
+                return vector
+            else:
+                 logger.error(f"[RAG_Emb] Query embedding has wrong shape: {vector.shape}, expected (256,).")
+                 return None
+        else:
+            logger.error("[RAG_Emb] 'embedding' key not found.")
+            return None
+    except Exception as e:
+        logger.error(f"[RAG_Emb] Error getting query embedding", exc_info=True)
+        return None
+
+# ===========================
+# YANDEX GPT (Completion)
+# ===========================
+def gpt_complete_with_rag(auth_token_or_key: str, user_text: str, history: List[Dict], retrieved_context: str) -> str:
+    """Получает ответ от YandexGPT, используя историю и найденный контекст."""
+    # ... (код этой функции без изменений, она просто передает текст) ...
+    system_message = {"role": "system", "text": SYSTEM_PROMPT}
+    if retrieved_context:
+        system_message["text"] += f"\n\n[КОНТЕКСТА ПОИСКА]:\n{retrieved_context}"
+
+    messages = [system_message]; messages.extend(history); messages.append({"role": "user", "text": user_text})
+
+    payload = {
+        "modelUri": MODEL_URI,
+        "completionOptions": {"stream": False, "temperature": 0.6, "maxTokens": 2000},
+        "messages": messages
+    }
+    # ✅ ИСПРАВЛЕНО: Правильное формирование заголовка
+    if auth_token_or_key.startswith("y0_"): auth_header = f"Bearer {auth_token_or_key}"
+    elif auth_token_or_key.startswith("AQVN"): auth_header = f"Api-Key {auth_token_or_key}"
+    else:
+        logger.warning(f"[AUTH] Unknown token/key format for completion. Assuming IAM.")
+        auth_header = f"Bearer {auth_token_or_key}"
+
+    headers = {"Authorization": auth_header, "Content-Type": "application/json"}
+
+    logger.info(f"[GPT] Sending request. History len: {len(history)}. Context len: {len(retrieved_context)}")
+    try:
+        resp = requests.post(YAGPT_URL, headers=headers, json=payload, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        response_text = data.get("result", {}).get("alternatives", [{}])[0].get("message", {}).get("text", "")
+        if not response_text:
+             logger.warning("[GPT] Received empty response.")
+             return "Извините, не могу сформулировать ответ."
+        logger.info(f"[GPT] Received response: {response_text[:50]}...")
+        return response_text
+    except Exception as e:
+        logger.error(f"[GPT] Request failed", exc_info=True)
+        raise ValueError(f"YandexGPT request failed: {e}") from e
+
+# ===========================
+# ПАРСИНГ TELEGRAM UPDATE
+# ===========================
+# ... (функции _ensure_int64 и extract_message без изменений) ...
+def _ensure_int64(v: Any) -> int:
+    if isinstance(v, bool): raise ValueError("chat_id is bool")
+    try: return int(v)
+    except Exception as e: raise ValueError(f"chat_id not int: {type(v)}: {v}") from e
+
+def extract_message(body: dict) -> Tuple[Optional[int], Optional[str]]:
+    chat_id = None; text = None
+    if msg := body.get("message"):
+        chat = msg.get("chat", {}); chat_id = chat.get("id"); text = msg.get("text")
+    elif edited := body.get("edited_message"):
+        chat = edited.get("chat", {}); chat_id = chat.get("id"); text = edited.get("text")
+    safe_chat_id = _ensure_int64(chat_id) if chat_id is not None else None
+    return safe_chat_id, text
+
+# ===========================
+# ОБРАБОТКА КОМАНД
+# ===========================
+def handle_command(chat_id: int, command: str) -> bool:
+    # ... (код без изменений) ...
+    if command == "/start":
+        send_telegram_message(chat_id, "👋 Привет! Я AI-ассистент «ЗвездаБот».\nСпрашивай про ростовые куклы!")
+        return True
+    if command == "/help":
+        send_telegram_message(chat_id, "ℹ️ Просто напиши мне свой вопрос о ростовых кукх.")
+        return True
+    return False
+
+# ===========================
+# ГЛАВНЫЙ HANDLER
+# ===========================
+def handler(event, context):
+    start_time = time.time()
+    chat_id = None
+    try:
+        # 1. Проверка YDB Pool
+        if ydb_pool is None: raise RuntimeError("YDB Pool not initialized.")
+
+        # 2. Парсинг запроса
+        # ... (код без изменений) ...
+        body = json.loads(event.get("body", "{}"))
+        chat_id, user_text = extract_message(body)
+        if not chat_id or not user_text: return {"statusCode": 200, "body": "OK (no message)"}
+        user_text = user_text.strip();
+        if not user_text: return {"statusCode": 200, "body": "OK (empty message)"}
+        logger.info(f"[MSG_START] chat={chat_id} text='{user_text[:50]}...'")
+
+        # 3. Обработка команд
+        # ... (код без изменений) ...
+        if user_text.startswith("/"):
+             if handle_command(chat_id, user_text):
+                 logger.info(f"[CMD_OK] chat={chat_id} command='{user_text}' handled.")
+                 return {"statusCode": 200, "body": "OK (command)"}
+             else:
+                 send_telegram_message(chat_id, f"Неизвестная команда: {user_text}")
+                 logger.warning(f"[CMD_UNKNOWN] chat={chat_id} command='{user_text}'")
+                 return {"statusCode": 200, "body": "OK (unknown command)"}
+
+        # --- RAG + GPT Логика ---
+        # 4. Определяем ЕДИНЫЙ токен/ключ для API
+        # ... (код без изменений) ...
+        auth_token_for_api: Optional[str] = None
+        auth_token_metadata = get_iam_token()
+        if auth_token_metadata: auth_token_for_api = auth_token_metadata
+        elif YC_API_KEY_FOR_EMBEDDINGS:
+             auth_token_for_api = YC_API_KEY_FOR_EMBEDDINGS
+             logger.info("[AUTH] Using YC_API_KEY_FOR_EMBEDDINGS for API calls.")
+        else: raise ValueError("Не удалось получить IAM-токен и не задан YC_API_KEY_FOR_EMBEDDINGS.")
+
+        # 5. Получаем историю
+        history = get_history(chat_id)
+
+        # 6. RAG: Вектор запроса (ожидаем 256)
+        query_vector = get_query_embedding(user_text, auth_token_for_api)
+
+        # 7. RAG: База знаний (из кеша или YDB, векторы 256)
+        all_knowledge_chunks = get_knowledge_chunks()
+
+        # 8. RAG: Поиск контекста (сравниваем векторы 256)
+        retrieved_chunk_texts = find_similar_chunks(query_vector, all_knowledge_chunks, RAG_TOP_K)
+        retrieved_context = "\n\n".join(retrieved_chunk_texts)
+        # Логируем найденный контекст
+        if retrieved_context:
+            logger.info(f"[RAG] Found context ({len(retrieved_chunk_texts)} chunks, len={len(retrieved_context)}): '{retrieved_context[:500]}...'")
+        else:
+            logger.info("[RAG] No relevant context found.")
+
+
+        # 9. Ответ GPT
+        response = gpt_complete_with_rag(auth_token_for_api, user_text, history, retrieved_context)
+
+        # 10. Отправка ответа
+        send_telegram_message(chat_id, response)
+
+        # 11. Сохранение истории
+        save_history(chat_id, user_text, response)
+
+        end_time = time.time()
+        logger.info(f"[OK] chat={chat_id} processed successfully in {end_time - start_time:.2f}s")
+        return {"statusCode": 200, "body": "OK"}
+
+    # --- Обработка ошибок ---
+    except Exception as e:
+        # ... (код без изменений) ...
+        end_time = time.time()
+        logger.error(f"[ERROR] Handler failed after {end_time - start_time:.2f}s for chat_id={chat_id}", exc_info=True)
+        if chat_id:
+            try:
+                error_message_for_user = "❌ Ошибка при обработке вашего запроса. Попробуйте ещё раз или напишите позже."
+                # ... (специфичные сообщения) ...
+                _send_error_message_safely(chat_id, error_message_for_user)
+            except Exception as notify_e:
+                logger.error(f"[ERROR] Failed to send error notification to chat {chat_id}", exc_info=True)
+        return {"statusCode": 200, "body": "OK (error processed)"}
+
+# Вспомогательная функция для безопасной отправки сообщения об ошибке
+def _send_error_message_safely(chat_id: int, text: str):
+     # ... (код без изменений) ...
+     try:
+          requests.post(TELEGRAM_URL, json={"chat_id": chat_id, "text": text}, timeout=5).raise_for_status()
+     except Exception as e:
+          logger.error(f"[_send_error_message_safely] Failed for chat {chat_id}: {e}")
